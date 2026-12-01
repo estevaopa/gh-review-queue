@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review queue</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1 id="title">Review queue</h1>
+    <div class="controls">
+      <label class="field">Refresh every
+        <select id="interval"></select>
+      </label>
+      <span id="updated" class="muted" aria-live="polite"></span>
+      <button id="refresh" type="button">Refresh</button>
+      <button id="enable-notifications" type="button" hidden>Enable notifications</button>
+    </div>
+  </header>
+
+  <section class="news" aria-live="polite">
+    <span id="new-count" hidden></span>
+    <button id="mark-seen" type="button" hidden>Mark as seen</button>
+  </section>
+
+  <section class="filters" aria-label="Filters">
+    <label class="field">Reviewer <select id="f-reviewer"></select></label>
+    <button id="my-queue" type="button">My queue</button>
+    <label class="field">Author <select id="f-author"></select></label>
+    <label class="field">Repo <select id="f-repo"></select></label>
+    <label class="field">Sort
+      <select id="sort">
+        <option value="oldest">Oldest first</option>
+        <option value="newest">Newest first</option>
+        <option value="repo">Repo A–Z</option>
+      </select>
+    </label>
+    <label class="field check"><input id="group" type="checkbox"> Group by repo</label>
+  </section>
+
+  <p id="banner" class="banner" role="status" hidden></p>
+  <p id="truncated" class="muted" hidden></p>
+  <main id="list"></main>
+</body>
+</html>
