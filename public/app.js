@@ -2,6 +2,7 @@ import { derivePrState } from './lib/state.js';
 import { buildView } from './lib/view.js';
 import { loadPrefs, savePrefs, INTERVAL_OPTIONS_MIN } from './lib/prefs.js';
 import { reconcileRefresh, notificationFor } from './lib/notify.js';
+import { createLineParser, initialLiveState, beginRefresh, applyEvent, livePrs } from './lib/live.js';
 
 const STATE_LABELS = {
   no_reviewer: 'No reviewer',
@@ -31,13 +32,11 @@ const prefs = loadPrefs(storage);
 const $ = (id) => document.getElementById(id);
 
 let org = '';
-let snapshot = null;
-let entries = [];
-let lastSuccessAt = null;
-let problem = null;
+let live = initialLiveState(null);
 let refreshing = false;
 let timer = null;
 let previousPending = null;
+let renderQueued = false;
 
 /**
  * @param {string} tag
@@ -71,6 +70,11 @@ function link(url, text, id, isNew) {
   return anchor;
 }
 
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const viewerLogin = () => live.snapshot?.viewerLogin ?? null;
+const lastSuccessAt = () => (live.snapshot ? Date.parse(live.snapshot.fetchedAt) || null : null);
+const currentView = () => buildView(livePrs(live).map((pr) => ({ pr, status: derivePrState(pr) })), prefs, viewerLogin(), Date.now());
+
 function persist() {
   savePrefs(storage, prefs);
 }
@@ -93,15 +97,17 @@ function shortAge(ms) {
 }
 
 function renderUpdated() {
-  if (refreshing) {
-    $('updated').textContent = snapshot ? 'Updating…' : 'Loading…';
+  const at = lastSuccessAt();
+  if (at) {
+    $('updated').textContent = `Updated ${shortAge(Date.now() - at)} ago`;
   } else {
-    $('updated').textContent = lastSuccessAt ? `Updated ${shortAge(Date.now() - lastSuccessAt)} ago` : '';
+    $('updated').textContent = refreshing ? 'Loading…' : '';
   }
 }
 
-function problemText() {
-  const since = lastSuccessAt ? ` Showing data from ${new Date(lastSuccessAt).toLocaleTimeString()}.` : '';
+function problemText(problem) {
+  const at = lastSuccessAt();
+  const since = at ? ` Showing data from ${clock(at)}.` : '';
   switch (problem.kind) {
     case 'auth':
       return 'GitHub CLI is not authenticated. Run "gh auth login" and press Refresh.';
@@ -109,6 +115,10 @@ function problemText() {
       return `The review-queue process is not running. Start it with "gh review-queue --org ${org}".`;
     case 'transient':
       return `GitHub did not respond.${since}`;
+    case 'rate_limited':
+      return `GitHub rate limit reached.${since} Next refresh after ${clock(problem.resetAt)}.`;
+    case 'partial':
+      return `Could not load ${problem.repos.join(', ')}. Showing their previous data.`;
     default:
       return `GitHub returned an error: ${problem.message}.${since}`;
   }
@@ -126,10 +136,14 @@ function fillSelect(select, options, value) {
 }
 
 function renderRow(row, showRepo) {
-  const head = el('div', { className: 'pr-head' }, [
-    link(row.url, showRepo ? row.key : `#${row.number}`, row.id, row.isNew),
+  const head = el('div', { className: 'pr-head' });
+  if (showRepo) {
+    head.append(el('span', { className: 'repo-tag', text: row.repo }));
+  }
+  head.append(
+    link(row.url, `#${row.number}`, row.id, row.isNew),
     el('span', { className: 'pr-title' }, [link(row.url, row.title, row.id, row.isNew)]),
-  ]);
+  );
   const meta = el('div', { className: 'pr-meta' }, [
     el('span', { text: `author: ${row.author}` }),
     el('span', { text: row.ageLabel }),
@@ -163,8 +177,8 @@ function renderRow(row, showRepo) {
 
 function renderList(view) {
   const list = $('list');
-  if (!snapshot) {
-    list.replaceChildren();
+  if (view.total === 0) {
+    list.replaceChildren(live.snapshot ? el('p', { className: 'empty', text: 'No open pull requests match these filters.' }) : '');
     return;
   }
   if (view.shown === 0) {
@@ -186,8 +200,7 @@ function renderList(view) {
 }
 
 function render() {
-  const viewerLogin = snapshot?.viewerLogin ?? null;
-  const view = buildView(entries, prefs, viewerLogin, Date.now());
+  const view = currentView();
   const title = `Review queue · ${org}`;
   const newCount = view.newIds.length;
 
@@ -197,31 +210,39 @@ function render() {
   $('new-count').hidden = newCount === 0;
   $('mark-seen').hidden = newCount === 0;
   $('enable-notifications').hidden = !('Notification' in window) || Notification.permission !== 'default';
-  $('my-queue').disabled = !viewerLogin;
+  $('my-queue').disabled = !viewerLogin();
   $('refresh').disabled = refreshing;
+  $('progress').hidden = live.progress === null;
+  $('progress-text').textContent = live.progress ?? '';
 
   fillSelect($('f-reviewer'), [{ value: '__all__', label: 'All' }, { value: '__none__', label: '(no reviewer)' }, ...view.options.reviewers], prefs.reviewer);
   fillSelect($('f-author'), [{ value: '__all__', label: 'All' }, ...view.options.authors.map((a) => ({ value: a, label: a }))], prefs.author);
   fillSelect($('f-repo'), [{ value: '__all__', label: 'All' }, ...view.options.repos.map((r) => ({ value: r, label: r }))], prefs.repo);
   $('sort').value = prefs.sort;
-  $('group').checked = prefs.group;
+  $('view').value = prefs.group ? 'repo' : 'list';
 
-  $('banner').hidden = problem === null;
-  $('banner').textContent = problem ? problemText() : '';
-  $('truncated').hidden = !snapshot?.truncated;
-  $('truncated').textContent = snapshot?.truncated
-    ? `Showing the first ${snapshot.prs.length} of ${snapshot.total} open pull requests (GitHub search limit).`
-    : '';
+  $('banner').hidden = live.problem === null;
+  $('banner').textContent = live.problem ? problemText(live.problem) : '';
 
   renderUpdated();
   renderList(view);
 }
 
-function notify(ids) {
-  if (!('Notification' in window) || Notification.permission !== 'granted') {
+function scheduleRender() {
+  if (!renderQueued) {
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      render();
+    });
+  }
+}
+
+function notify(ids, prs) {
+  if (ids.length === 0 || !('Notification' in window) || Notification.permission !== 'granted') {
     return;
   }
-  const byId = new Map(snapshot.prs.map((pr) => [pr.id, pr]));
+  const byId = new Map(prs.map((pr) => [pr.id, pr]));
   for (const id of ids) {
     const { title, body, tag } = notificationFor(byId.get(id));
     const notification = new Notification(title, { body, tag });
@@ -232,40 +253,65 @@ function notify(ids) {
   }
 }
 
-function applySnapshot(next) {
-  snapshot = next;
-  lastSuccessAt = Date.parse(next.fetchedAt) || Date.now();
-  entries = next.prs.map((pr) => ({ pr, status: derivePrState(pr) }));
-  const step = reconcileRefresh({ previousPending, seen: prefs.seen, prs: next.prs, viewerLogin: next.viewerLogin });
-  previousPending = step.pending;
+function onDone({ snapshot, cached }) {
+  const step = reconcileRefresh({
+    previousPending: cached ? null : previousPending,
+    seen: prefs.seen,
+    prs: snapshot.prs,
+    viewerLogin: snapshot.viewerLogin,
+  });
+  if (!cached || previousPending === null) {
+    previousPending = step.pending;
+  }
   prefs.seen = step.seen;
   persist();
-  notify(step.notifyIds);
+  notify(step.notifyIds, snapshot.prs);
+}
+
+function handleEvent(event) {
+  live = applyEvent(live, event);
+  if (event.type === 'done' && event.snapshot) {
+    onDone(event);
+  }
+  scheduleRender();
 }
 
 function schedule() {
   clearTimeout(timer);
-  timer = setTimeout(refresh, prefs.intervalMin * 60000);
+  timer = setTimeout(() => refresh('auto'), prefs.intervalMin * 60000);
 }
 
-async function refresh() {
+async function refresh(trigger) {
   if (refreshing) {
     return;
   }
   refreshing = true;
   clearTimeout(timer);
+  live = beginRefresh(live);
   render();
   try {
-    const response = await fetch('/api/snapshot', { cache: 'no-store' });
-    const body = await response.json().catch(() => null);
-    if (response.ok && Array.isArray(body?.prs)) {
-      applySnapshot(body);
-      problem = null;
+    const response = await fetch(`/api/refresh?trigger=${trigger}`, { cache: 'no-store' });
+    if (!response.ok || !response.body) {
+      handleEvent({ type: 'error', error: { kind: 'unknown', message: `HTTP ${response.status}` } });
     } else {
-      problem = body?.error ?? { kind: 'unknown', message: `HTTP ${response.status}` };
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const parser = createLineParser(handleEvent);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        parser.push(decoder.decode(value, { stream: true }));
+      }
+      parser.push(decoder.decode());
+      parser.end();
+      if (live.progress !== null) {
+        handleEvent({ type: 'error', error: { kind: 'stopped' } });
+      }
     }
   } catch {
-    problem = { kind: 'stopped' };
+    handleEvent({ type: 'error', error: { kind: 'stopped' } });
   } finally {
     refreshing = false;
     render();
@@ -283,9 +329,9 @@ function bindControls() {
   $('interval').addEventListener('change', (event) => {
     prefs.intervalMin = Number(event.target.value);
     persist();
-    refresh();
+    refresh('auto');
   });
-  $('refresh').addEventListener('click', () => refresh());
+  $('refresh').addEventListener('click', () => refresh('manual'));
   $('enable-notifications').addEventListener('click', async () => {
     try {
       await Notification.requestPermission();
@@ -293,12 +339,10 @@ function bindControls() {
       render();
     }
   });
-  $('mark-seen').addEventListener('click', () => {
-    markSeen(buildView(entries, prefs, snapshot?.viewerLogin ?? null, Date.now()).newIds);
-  });
+  $('mark-seen').addEventListener('click', () => markSeen(currentView().newIds));
   $('my-queue').addEventListener('click', () => {
-    if (snapshot?.viewerLogin) {
-      prefs.reviewer = snapshot.viewerLogin;
+    if (viewerLogin()) {
+      prefs.reviewer = viewerLogin();
       persist();
       render();
     }
@@ -310,8 +354,8 @@ function bindControls() {
       render();
     });
   }
-  $('group').addEventListener('change', (event) => {
-    prefs.group = event.target.checked;
+  $('view').addEventListener('change', (event) => {
+    prefs.group = event.target.value === 'repo';
     persist();
     render();
   });
@@ -324,9 +368,19 @@ async function boot() {
   } catch {
     org = '';
   }
+  try {
+    const response = await fetch('/api/snapshot', { cache: 'no-store' });
+    if (response.status === 200) {
+      const snapshot = await response.json();
+      live = initialLiveState(snapshot);
+      previousPending = reconcileRefresh({ previousPending: null, seen: prefs.seen, prs: snapshot.prs, viewerLogin: snapshot.viewerLogin }).pending;
+    }
+  } catch {
+    live = initialLiveState(null);
+  }
   render();
   setInterval(renderUpdated, UPDATED_TICK_MS);
-  refresh();
+  refresh('auto');
 }
 
 boot();

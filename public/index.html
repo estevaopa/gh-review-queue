@@ -20,6 +20,11 @@
     </div>
   </header>
 
+  <div id="progress" class="progress" role="status" aria-live="polite" hidden>
+    <span class="spinner" aria-hidden="true"></span>
+    <span id="progress-text"></span>
+  </div>
+
   <section class="news" aria-live="polite">
     <span id="new-count" hidden></span>
     <button id="mark-seen" type="button" hidden>Mark as seen</button>
@@ -37,11 +42,15 @@
         <option value="repo">Repo A–Z</option>
       </select>
     </label>
-    <label class="field check"><input id="group" type="checkbox"> Group by repo</label>
+    <label class="field">View
+      <select id="view">
+        <option value="repo">By repository</option>
+        <option value="list">List</option>
+      </select>
+    </label>
   </section>
 
   <p id="banner" class="banner" role="status" hidden></p>
-  <p id="truncated" class="muted" hidden></p>
   <main id="list"></main>
 </body>
 </html>
