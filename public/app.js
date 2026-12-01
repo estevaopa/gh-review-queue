@@ -1,8 +1,8 @@
 import { derivePrState } from './lib/state.js';
 import { buildView } from './lib/view.js';
 import { loadPrefs, savePrefs, INTERVAL_OPTIONS_MIN } from './lib/prefs.js';
-import { reconcileRefresh, notificationFor } from './lib/notify.js';
-import { createLineParser, initialLiveState, beginRefresh, applyEvent, livePrs } from './lib/live.js';
+import { reconcileDone, notificationFor } from './lib/notify.js';
+import { createLineParser, initialLiveState, beginRefresh, applyEvent, livePrs, affectsList } from './lib/live.js';
 
 const STATE_LABELS = {
   no_reviewer: 'No reviewer',
@@ -37,6 +37,7 @@ let refreshing = false;
 let timer = null;
 let previousPending = null;
 let renderQueued = false;
+const collapsedRepos = new Set();
 
 /**
  * @param {string} tag
@@ -127,6 +128,12 @@ function problemText(problem) {
 function fillSelect(select, options, value) {
   const values = new Set(options.map((option) => option.value));
   const all = values.has(value) ? options : [...options, { value, label: value.replace(/^team:(.*)$/, '$1 (team)') }];
+  const signature = all.map((option) => `${option.value}\u0000${option.label}`).join('\u0001');
+  if (select.dataset.signature === signature) {
+    select.value = value;
+    return;
+  }
+  select.dataset.signature = signature;
   select.replaceChildren(...all.map((option) => {
     const node = el('option', { text: option.label });
     node.value = option.value;
@@ -194,7 +201,14 @@ function renderList(view) {
       el('summary', {}, [document.createTextNode(`${group.repo} `), el('span', { className: 'count', text: `(${group.rows.length})` })]),
       ...rows,
     ]);
-    details.open = true;
+    details.open = !collapsedRepos.has(group.repo);
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        collapsedRepos.delete(group.repo);
+      } else {
+        collapsedRepos.add(group.repo);
+      }
+    });
     return details;
   }));
 }
@@ -212,8 +226,7 @@ function render() {
   $('enable-notifications').hidden = !('Notification' in window) || Notification.permission !== 'default';
   $('my-queue').disabled = !viewerLogin();
   $('refresh').disabled = refreshing;
-  $('progress').hidden = live.progress === null;
-  $('progress-text').textContent = live.progress ?? '';
+  renderProgress();
 
   fillSelect($('f-reviewer'), [{ value: '__all__', label: 'All' }, { value: '__none__', label: '(no reviewer)' }, ...view.options.reviewers], prefs.reviewer);
   fillSelect($('f-author'), [{ value: '__all__', label: 'All' }, ...view.options.authors.map((a) => ({ value: a, label: a }))], prefs.author);
@@ -226,6 +239,11 @@ function render() {
 
   renderUpdated();
   renderList(view);
+}
+
+function renderProgress() {
+  $('progress').hidden = live.progress === null;
+  $('progress-text').textContent = live.progress ?? '';
 }
 
 function scheduleRender() {
@@ -253,19 +271,12 @@ function notify(ids, prs) {
   }
 }
 
-function onDone({ snapshot, cached }) {
-  const step = reconcileRefresh({
-    previousPending: cached ? null : previousPending,
-    seen: prefs.seen,
-    prs: snapshot.prs,
-    viewerLogin: snapshot.viewerLogin,
-  });
-  if (!cached || previousPending === null) {
-    previousPending = step.pending;
-  }
+function onDone(done) {
+  const step = reconcileDone({ previousPending, done, seen: prefs.seen });
+  previousPending = step.previousPending;
   prefs.seen = step.seen;
   persist();
-  notify(step.notifyIds, snapshot.prs);
+  notify(step.notifyIds, done.snapshot.prs);
 }
 
 function handleEvent(event) {
@@ -273,7 +284,11 @@ function handleEvent(event) {
   if (event.type === 'done' && event.snapshot) {
     onDone(event);
   }
-  scheduleRender();
+  if (affectsList(event)) {
+    scheduleRender();
+  } else {
+    renderProgress();
+  }
 }
 
 function schedule() {
@@ -373,7 +388,6 @@ async function boot() {
     if (response.status === 200) {
       const snapshot = await response.json();
       live = initialLiveState(snapshot);
-      previousPending = reconcileRefresh({ previousPending: null, seen: prefs.seen, prs: snapshot.prs, viewerLogin: snapshot.viewerLogin }).pending;
     }
   } catch {
     live = initialLiveState(null);

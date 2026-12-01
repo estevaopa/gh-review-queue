@@ -78,3 +78,12 @@ test('applyEvent does not mutate the previous state', () => {
   applyEvent(before, { type: 'repo', repo: 'b', prs: [pr('b', 1)] });
   assert.deepEqual([...before.repos.keys()], ['a']);
 });
+
+test('only events that change the pull requests on screen need a list render', async () => {
+  const { affectsList } = await import('../public/lib/live.js');
+  assert.equal(affectsList({ type: 'progress', message: 'x' }), false);
+  assert.equal(affectsList({ type: 'repo_failed', repo: 'a', error: {} }), false);
+  assert.equal(affectsList({ type: 'repo', repo: 'a', prs: [] }), true);
+  assert.equal(affectsList({ type: 'done', snapshot: null, cached: true }), true);
+  assert.equal(affectsList({ type: 'error', error: { kind: 'transient' } }), true);
+});

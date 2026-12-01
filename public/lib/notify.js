@@ -48,3 +48,25 @@ export function reconcileRefresh({ previousPending, seen, prs, viewerLogin }) {
   const pending = directPendingIds(prs, viewerLogin);
   return { notifyIds: newlyRequested(previousPending, pending), pending, seen: pruneSeen(seen, pending) };
 }
+
+/**
+ * Bookkeeping for a finished refresh. The first one after the page opens only sets the baseline
+ * (spec: it highlights but does not notify); a cached answer never moves an existing baseline.
+ *
+ * @param {{previousPending: Set<string>|null, done: {snapshot: import('./types.js').Snapshot, cached: boolean}, seen: string[]}} input
+ * @returns {{notifyIds: string[], previousPending: Set<string>, seen: string[]}}
+ */
+export function reconcileDone({ previousPending, done, seen }) {
+  const { snapshot, cached } = done;
+  const step = reconcileRefresh({
+    previousPending: cached ? null : previousPending,
+    seen,
+    prs: snapshot.prs,
+    viewerLogin: snapshot.viewerLogin,
+  });
+  return {
+    notifyIds: step.notifyIds,
+    previousPending: !cached || previousPending === null ? step.pending : previousPending,
+    seen: step.seen,
+  };
+}

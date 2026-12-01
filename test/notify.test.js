@@ -49,3 +49,28 @@ test('a repeat review request is new again after the earlier one was seen and re
   assert.deepEqual(step.notifyIds, ['PR_1']);
   assert.deepEqual(newIds(requested, step.seen), ['PR_1']);
 });
+
+test('the first refresh after opening the page never notifies, even when it is fresh', async () => {
+  const { reconcileDone } = await import('../public/lib/notify.js');
+  const snap = (pending) => ({ org: 'acme', viewerLogin: 'ana', fetchedAt: 'x', failedRepos: [], prs: pending.map((id) => makePr({ id, pendingReviewers: [{ kind: 'user', name: 'ana' }] })) });
+
+  let step = reconcileDone({ previousPending: null, done: { snapshot: snap(['PR_1']), cached: false }, seen: [] });
+  assert.deepEqual(step.notifyIds, []);
+  assert.deepEqual([...step.previousPending], ['PR_1']);
+
+  step = reconcileDone({ previousPending: step.previousPending, done: { snapshot: snap(['PR_1', 'PR_2']), cached: true }, seen: step.seen });
+  assert.deepEqual(step.notifyIds, []);
+  assert.deepEqual([...step.previousPending], ['PR_1']);
+
+  step = reconcileDone({ previousPending: step.previousPending, done: { snapshot: snap(['PR_1', 'PR_2']), cached: false }, seen: step.seen });
+  assert.deepEqual(step.notifyIds, ['PR_2']);
+  assert.deepEqual([...step.previousPending], ['PR_1', 'PR_2']);
+});
+
+test('a cached first refresh sets the baseline', async () => {
+  const { reconcileDone } = await import('../public/lib/notify.js');
+  const snapshot = { org: 'acme', viewerLogin: 'ana', fetchedAt: 'x', failedRepos: [], prs: [makePr({ id: 'PR_1', pendingReviewers: [{ kind: 'user', name: 'ana' }] })] };
+  const step = reconcileDone({ previousPending: null, done: { snapshot, cached: true }, seen: [] });
+  assert.deepEqual(step.notifyIds, []);
+  assert.deepEqual([...step.previousPending], ['PR_1']);
+});

@@ -120,3 +120,11 @@ export function applyEvent(state, event) {
 export function livePrs(state) {
   return [...state.repos.values()].flat();
 }
+
+/**
+ * @param {object} event One event of the refresh stream.
+ * @returns {boolean} Whether the event changes the pull requests or notices on screen; progress only moves the strip.
+ */
+export function affectsList(event) {
+  return event.type === 'repo' || event.type === 'done' || event.type === 'error';
+}
