@@ -35,7 +35,7 @@ The page lives at `http://localhost:<port>` while the command runs. Stop it with
 
 ## What the page shows
 
-Open, non-draft pull requests of non-archived repositories in the organization (`org:<org> is:pr is:open draft:false archived:false`).
+Open, non-draft pull requests of every non-archived repository in the organization. The extension lists the repositories that have open pull requests and loads them one by one, four at a time, in name order. A strip under the header says what is being loaded (`Loading repositories…`, `Loading repo-a (3 of 18)…`, `Checking mergeability of repo-a…`), and each repository appears as soon as it is loaded.
 
 For each pull request: reviewers still pending, who approved, who requested changes, CI of the last commit, age since it was opened, and a state.
 
@@ -57,7 +57,14 @@ Approval follows GitHub when the base branch has a required-review rule. Without
 | Blocked by GitHub | Branch protection or rulesets block the merge |
 | Mergeability pending | GitHub has not finished computing mergeability |
 
-Filters: reviewer (including teams and `(no reviewer)`), author and repository. `My queue` selects your own login. Sort by oldest, newest or repository, optionally grouped by repository. The refresh interval (1 to 30 minutes, default 5) and filters are remembered by your browser.
+Filters: reviewer (including teams and `(no reviewer)`), author and repository. `My queue` selects your own login. Sort by oldest, newest or repository. `View` shows the pull requests grouped by repository or as one list; in the list each card carries its repository name. The refresh interval (1 to 30 minutes, default 5), the view and the filters are remembered by your browser.
+
+## Refreshing
+
+- The process keeps the last refresh in memory. Opening or reloading the page shows it at once and starts a new refresh in the background.
+- Automatic refreshes (the timer of each open tab, and opening the page) reuse the last refresh when it finished less than 60 seconds ago, so several tabs do not multiply the cost. `Refresh` always asks GitHub.
+- If one repository fails to load, the others still refresh; that repository keeps its previous data and is named in a notice.
+- If the GitHub GraphQL rate limit is reached, the page says so and when the next refresh will happen. The process stops calling GitHub until the limit resets (5 minutes for GitHub's secondary limit).
 
 ## Notifications
 
@@ -65,8 +72,8 @@ Click `Enable notifications` once. While the page is open (in any tab, even in t
 
 ## Limits
 
-- GitHub search returns at most 1,000 results; larger organizations show the first 1,000 open pull requests.
-- Each refresh costs a few GraphQL points (about 6 for 90 open pull requests) and takes several seconds.
+- Cost and time grow with the number of repositories that have open pull requests: about 1 GraphQL point and a few seconds per repository, four in parallel. An organization with 18 such repositories and 90 open pull requests costs about 25 points and 15–25 seconds per refresh.
+- GitHub allows 5,000 GraphQL points per hour per user, shared with everything else you do through the GraphQL API. With a 5-minute interval the example above uses about 300 points per hour; with a 1-minute interval and many repositories, a large share of the quota.
 
 ## Development
 
