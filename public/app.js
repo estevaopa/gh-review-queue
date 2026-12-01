@@ -1,7 +1,7 @@
 import { derivePrState } from './lib/state.js';
 import { buildView } from './lib/view.js';
-import { loadPrefs, savePrefs, pruneSeen, INTERVAL_OPTIONS_MIN } from './lib/prefs.js';
-import { directPendingIds, newlyRequested, notificationFor } from './lib/notify.js';
+import { loadPrefs, savePrefs, INTERVAL_OPTIONS_MIN } from './lib/prefs.js';
+import { reconcileRefresh, notificationFor } from './lib/notify.js';
 
 const STATE_LABELS = {
   no_reviewer: 'No reviewer',
@@ -57,7 +57,7 @@ function el(tag, { className, text } = {}, children = []) {
   return node;
 }
 
-function link(url, text, id) {
+function link(url, text, id, isNew) {
   if (typeof url !== 'string' || !url.startsWith('https://github.com/')) {
     return el('span', { text });
   }
@@ -65,7 +65,9 @@ function link(url, text, id) {
   anchor.href = url;
   anchor.target = '_blank';
   anchor.rel = 'noopener';
-  anchor.addEventListener('click', () => markSeen([id]));
+  if (isNew) {
+    anchor.addEventListener('click', () => markSeen([id]));
+  }
   return anchor;
 }
 
@@ -125,8 +127,8 @@ function fillSelect(select, options, value) {
 
 function renderRow(row, showRepo) {
   const head = el('div', { className: 'pr-head' }, [
-    link(row.url, showRepo ? row.key : `#${row.number}`, row.id),
-    el('span', { className: 'pr-title' }, [link(row.url, row.title, row.id)]),
+    link(row.url, showRepo ? row.key : `#${row.number}`, row.id, row.isNew),
+    el('span', { className: 'pr-title' }, [link(row.url, row.title, row.id, row.isNew)]),
   ]);
   const meta = el('div', { className: 'pr-meta' }, [
     el('span', { text: `author: ${row.author}` }),
@@ -234,11 +236,11 @@ function applySnapshot(next) {
   snapshot = next;
   lastSuccessAt = Date.parse(next.fetchedAt) || Date.now();
   entries = next.prs.map((pr) => ({ pr, status: derivePrState(pr) }));
-  const current = directPendingIds(next.prs, next.viewerLogin);
-  notify(newlyRequested(previousPending, current));
-  previousPending = current;
-  prefs.seen = pruneSeen(prefs.seen, new Set(next.prs.map((pr) => pr.id)));
+  const step = reconcileRefresh({ previousPending, seen: prefs.seen, prs: next.prs, viewerLogin: next.viewerLogin });
+  previousPending = step.pending;
+  prefs.seen = step.seen;
   persist();
+  notify(step.notifyIds);
 }
 
 function schedule() {

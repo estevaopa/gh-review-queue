@@ -70,6 +70,14 @@ export function createServer({ client, org, publicDir, log = console.log }) {
       return;
     }
     const { pathname } = new URL(req.url, `http://localhost:${port}`);
+    const ownOrigins = [`http://localhost:${port}`, `http://127.0.0.1:${port}`];
+    const fetchSite = req.headers['sec-fetch-site'];
+    const foreignSite = fetchSite === 'cross-site' || fetchSite === 'same-site';
+    const foreignOrigin = req.headers.origin !== undefined && !ownOrigins.includes(req.headers.origin);
+    if (pathname.startsWith('/api/') && (foreignSite || foreignOrigin)) {
+      send(res, 403, 'text/plain; charset=utf-8', 'Forbidden');
+      return;
+    }
 
     if (pathname === '/api/config') {
       sendJson(res, 200, { org });

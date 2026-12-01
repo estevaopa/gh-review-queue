@@ -180,3 +180,29 @@ test('validateOrg calls the orgs endpoint', async () => {
   await createGithubClient({ runGh }).validateOrg('acme');
   assert.deepEqual(calls[0], ['api', 'orgs/acme']);
 });
+
+test('review history excludes COMMENTED reviews so change requests stay in the window', async () => {
+  const { SEARCH_QUERY } = await import('../src/github.js');
+  assert.match(SEARCH_QUERY, /reviews\(last: 30, states: \[APPROVED, CHANGES_REQUESTED, DISMISSED\]\)/);
+});
+
+test('a gh call killed by the timeout is transient', () => {
+  assert.deepEqual(
+    classifyGhError({ killed: true, signal: 'SIGKILL', stderr: '', message: 'Command failed: gh api graphql -f query=...' }),
+    { kind: 'transient', message: 'GitHub CLI did not answer within 60 s' },
+  );
+});
+
+test('defaultRunGh runs gh with a 60 s timeout and passes kill details on', async () => {
+  const { defaultRunGh, GH_TIMEOUT_MS } = await import('../src/github.js');
+  assert.equal(GH_TIMEOUT_MS, 60000);
+  let seenOptions;
+  const execFileImpl = (cmd, args, options, callback) => {
+    seenOptions = options;
+    const error = Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGKILL' });
+    callback(error, '', '');
+  };
+  await assert.rejects(defaultRunGh(['api', 'user'], { execFileImpl }), (err) => err.killed === true && err.signal === 'SIGKILL');
+  assert.equal(seenOptions.timeout, 60000);
+  assert.equal(seenOptions.killSignal, 'SIGKILL');
+});

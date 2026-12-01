@@ -32,8 +32,8 @@ before(async () => {
 });
 after(() => server.close());
 
-const get = (path, host = `localhost:${port}`) => new Promise((resolve, reject) => {
-  const req = http.request({ host: '127.0.0.1', port, path, method: 'GET', headers: { Host: host } }, (res) => {
+const get = (path, host = `localhost:${port}`, extraHeaders = {}) => new Promise((resolve, reject) => {
+  const req = http.request({ host: '127.0.0.1', port, path, method: 'GET', headers: { Host: host, ...extraHeaders } }, (res) => {
     let body = '';
     res.on('data', (part) => { body += part; });
     res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
@@ -99,4 +99,20 @@ test('concurrent snapshot requests share one fetch', async () => {
   assert.equal(a.status, 200);
   assert.equal(b.status, 200);
   assert.equal(client.calls, 1);
+});
+
+test('requests from other sites are rejected with 403', async () => {
+  client.calls = 0;
+  client.result = () => Promise.resolve({ snapshot, stats: { cost: 1, remaining: 1, ms: 1 } });
+  assert.equal((await get('/api/snapshot', undefined, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await get('/api/snapshot', undefined, { 'Sec-Fetch-Site': 'same-site' })).status, 403);
+  assert.equal((await get('/api/snapshot', undefined, { Origin: 'https://evil.example' })).status, 403);
+  assert.equal(client.calls, 0);
+  assert.equal((await get('/api/snapshot', undefined, { 'Sec-Fetch-Site': 'same-origin', Origin: `http://localhost:${port}` })).status, 200);
+  assert.equal((await get('/', undefined, { 'Sec-Fetch-Site': 'none' })).status, 200);
+});
+
+test('cross-site navigation to the page itself is allowed', async () => {
+  assert.equal((await get('/', undefined, { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' })).status, 200);
+  assert.equal((await get('/app.js', undefined, { 'Sec-Fetch-Site': 'same-origin' })).status, 404);
 });

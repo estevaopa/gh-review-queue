@@ -26,3 +26,26 @@ test('a request that left and came back notifies again', () => {
 
 test('notificationFor', () =>
   assert.deepEqual(notificationFor(makePr({ repo: 'repo-a', number: 7, title: 'Fix login' })), { title: 'Review requested', body: 'repo-a#7 · Fix login', tag: 'PR_1' }));
+
+test('a repeat review request is new again after the earlier one was seen and reviewed', async () => {
+  const { reconcileRefresh } = await import('../public/lib/notify.js');
+  const { buildView } = await import('../public/lib/view.js');
+  const { derivePrState } = await import('../public/lib/state.js');
+  const { DEFAULT_PREFS } = await import('../public/lib/prefs.js');
+  const requested = [makePr({ id: 'PR_1', pendingReviewers: [{ kind: 'user', name: 'ana' }] })];
+  const reviewed = [makePr({ id: 'PR_1', pendingReviewers: [] })];
+  const newIds = (prs, seen) => buildView(prs.map((pr) => ({ pr, status: derivePrState(pr) })), { ...DEFAULT_PREFS, seen }, 'ana', Date.now()).newIds;
+
+  let step = reconcileRefresh({ previousPending: null, seen: [], prs: requested, viewerLogin: 'ana' });
+  assert.deepEqual(step.notifyIds, []);
+  let seen = [...step.seen, 'PR_1'];
+  assert.deepEqual(newIds(requested, seen), []);
+
+  step = reconcileRefresh({ previousPending: step.pending, seen, prs: reviewed, viewerLogin: 'ana' });
+  seen = step.seen;
+  assert.deepEqual(seen, []);
+
+  step = reconcileRefresh({ previousPending: step.pending, seen, prs: requested, viewerLogin: 'ana' });
+  assert.deepEqual(step.notifyIds, ['PR_1']);
+  assert.deepEqual(newIds(requested, step.seen), ['PR_1']);
+});

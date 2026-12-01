@@ -1,3 +1,5 @@
+import { pruneSeen } from './prefs.js';
+
 /** @typedef {import('./types.js').NormalizedPr} NormalizedPr */
 
 /**
@@ -32,4 +34,17 @@ export function newlyRequested(previous, current) {
  */
 export function notificationFor(pr) {
   return { title: 'Review requested', body: `${pr.repo}#${pr.number} · ${pr.title}`, tag: pr.id };
+}
+
+/**
+ * Bookkeeping after each refresh: which PRs to notify, the viewer's pending set for the next
+ * refresh, and the seen list pruned to PRs still waiting on the viewer, so that a repeat
+ * request after a review is new again.
+ *
+ * @param {{previousPending: Set<string>|null, seen: string[], prs: NormalizedPr[], viewerLogin: string|null}} input
+ * @returns {{notifyIds: string[], pending: Set<string>, seen: string[]}}
+ */
+export function reconcileRefresh({ previousPending, seen, prs, viewerLogin }) {
+  const pending = directPendingIds(prs, viewerLogin);
+  return { notifyIds: newlyRequested(previousPending, pending), pending, seen: pruneSeen(seen, pending) };
 }

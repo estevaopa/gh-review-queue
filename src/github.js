@@ -8,6 +8,7 @@ import { isMergeCandidate } from '../public/lib/state.js';
 export const PAGE_SIZE = 50;
 export const MERGE_BATCH = 20;
 export const SEARCH_CAP = 1000;
+export const GH_TIMEOUT_MS = 60000;
 
 export const SEARCH_QUERY = `query($q: String!, $first: Int!, $cursor: String) {
   rateLimit { cost remaining }
@@ -21,7 +22,7 @@ export const SEARCH_QUERY = `query($q: String!, $first: Int!, $cursor: String) {
       repository { name owner { login } }
       reviewDecision mergeable
       reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Team { slug } } } }
-      reviews(last: 30) { nodes { author { login __typename } state submittedAt } }
+      reviews(last: 30, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) { nodes { author { login __typename } state submittedAt } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
     } }
   }
@@ -100,6 +101,9 @@ const firstLine = (text) => (text ?? '').split('\n').map((line) => line.trim()).
  * @returns {GhFailure}
  */
 export function classifyGhError(err) {
+  if (err.killed || err.signal) {
+    return { kind: 'transient', message: `GitHub CLI did not answer within ${GH_TIMEOUT_MS / 1000} s` };
+  }
   const text = `${err.stderr ?? ''}\n${err.message ?? ''}`;
   const message = (firstLine(err.stderr) || firstLine(err.message) || 'Unknown error').slice(0, 300);
   if (/HTTP 401|gh auth login|not logged in|authentication required/i.test(text)) {
@@ -117,13 +121,15 @@ export function classifyGhError(err) {
 
 /**
  * @param {string[]} args
+ * @param {{execFileImpl?: typeof execFile}} [options]
  * @returns {Promise<string>}
  */
-export function defaultRunGh(args) {
+export function defaultRunGh(args, { execFileImpl = execFile } = {}) {
   return new Promise((resolve, reject) => {
-    execFile('gh', args, { maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const options = { maxBuffer: 64 * 1024 * 1024, timeout: GH_TIMEOUT_MS, killSignal: 'SIGKILL' };
+    execFileImpl('gh', args, options, (error, stdout, stderr) => {
       if (error) {
-        reject({ stderr, stdout, message: error.message });
+        reject({ stderr, stdout, message: error.message, killed: error.killed === true, signal: error.signal ?? null });
       } else {
         resolve(stdout);
       }
