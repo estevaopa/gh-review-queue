@@ -50,9 +50,8 @@
  * @property {string} org
  * @property {string} viewerLogin
  * @property {string} fetchedAt
- * @property {number} total
- * @property {boolean} truncated
  * @property {NormalizedPr[]} prs
+ * @property {string[]} failedRepos Repositories whose last load failed; their previous pull requests are kept.
  */
 
 export {};
