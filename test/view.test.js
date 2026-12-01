@@ -4,7 +4,7 @@ import { buildView, formatAge, ciKind } from '../public/lib/view.js';
 import { derivePrState } from '../public/lib/state.js';
 import { makePr, review } from './helpers.js';
 
-const DEFAULT_PREFS = { intervalMin: 5, reviewer: '__all__', author: '__all__', repo: '__all__', sort: 'oldest', group: true, seen: [] };
+import { DEFAULT_PREFS } from '../public/lib/prefs.js';
 const NOW = Date.parse('2026-11-30T12:00:00Z');
 const entry = (o) => {
   const pr = makePr(o);
