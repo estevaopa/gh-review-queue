@@ -7,18 +7,16 @@ const CONTENT_TYPES = {
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
 };
+const BASE_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+const TEXT = 'text/plain; charset=utf-8';
 
 function send(res, status, contentType, body) {
-  res.writeHead(status, {
-    'Content-Type': contentType,
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
+  res.writeHead(status, { ...BASE_HEADERS, 'Content-Type': contentType });
   res.end(body);
 }
 
 const sendJson = (res, status, value) => send(res, status, 'application/json; charset=utf-8', JSON.stringify(value));
-const notFound = (res) => send(res, 404, 'text/plain; charset=utf-8', 'Not found');
+const notFound = (res) => send(res, 404, TEXT, 'Not found');
 
 /**
  * @param {string} publicDir
@@ -41,41 +39,67 @@ function resolveStatic(publicDir, pathname) {
 }
 
 /**
- * @param {{client: {fetchSnapshot(org: string): Promise<{snapshot: object, stats: {cost: number, remaining: number|null, ms: number}}>}, org: string, publicDir: string, log?: (line: string) => void}} options
+ * Streams the hub's events for one refresh as NDJSON and ends after `done` or `error`.
+ *
+ * @param {http.ServerResponse} res
+ * @param {{subscribe(trigger: 'auto'|'manual', listener: (event: object) => void): () => void}} hub
+ * @param {'auto'|'manual'} trigger
+ */
+function streamRefresh(res, hub, trigger) {
+  res.writeHead(200, { ...BASE_HEADERS, 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+  let open = true;
+  let unsubscribe = () => {};
+  const close = () => {
+    if (open) {
+      open = false;
+      unsubscribe();
+    }
+  };
+  unsubscribe = hub.subscribe(trigger, (event) => {
+    if (!open) {
+      return;
+    }
+    res.write(`${JSON.stringify(event)}\n`);
+    if (event.type === 'done' || event.type === 'error') {
+      close();
+      res.end();
+    }
+  });
+  if (!open) {
+    unsubscribe();
+    return;
+  }
+  res.on('close', close);
+}
+
+/**
+ * @param {{hub: {latest(): object|null, subscribe(trigger: 'auto'|'manual', listener: (event: object) => void): () => void}, org: string, publicDir: string}} options
  * @returns {http.Server}
  */
-export function createServer({ client, org, publicDir, log = console.log }) {
-  let inflight = null;
-
-  const refresh = () => {
-    inflight ??= client.fetchSnapshot(org)
-      .then(({ snapshot, stats }) => {
-        log(`[review-queue] ${snapshot.prs.length} PRs in ${(stats.ms / 1000).toFixed(1)} s, ${stats.cost} points, ${stats.remaining} left`);
-        return snapshot;
-      })
-      .finally(() => {
-        inflight = null;
-      });
-    return inflight;
-  };
-
-  const server = http.createServer(async (req, res) => {
-    const port = server.address().port;
+export function createServer({ hub, org, publicDir }) {
+  async function handle(req, res, port) {
     if (req.headers.host !== `localhost:${port}` && req.headers.host !== `127.0.0.1:${port}`) {
-      send(res, 403, 'text/plain; charset=utf-8', 'Forbidden');
+      send(res, 403, TEXT, 'Forbidden');
       return;
     }
     if (req.method !== 'GET') {
       notFound(res);
       return;
     }
-    const { pathname } = new URL(req.url, `http://localhost:${port}`);
+    let url;
+    try {
+      url = new URL(req.url, `http://localhost:${port}`);
+    } catch {
+      send(res, 400, TEXT, 'Bad request');
+      return;
+    }
+    const { pathname } = url;
     const ownOrigins = [`http://localhost:${port}`, `http://127.0.0.1:${port}`];
     const fetchSite = req.headers['sec-fetch-site'];
     const foreignSite = fetchSite === 'cross-site' || fetchSite === 'same-site';
     const foreignOrigin = req.headers.origin !== undefined && !ownOrigins.includes(req.headers.origin);
     if (pathname.startsWith('/api/') && (foreignSite || foreignOrigin)) {
-      send(res, 403, 'text/plain; charset=utf-8', 'Forbidden');
+      send(res, 403, TEXT, 'Forbidden');
       return;
     }
 
@@ -84,11 +108,17 @@ export function createServer({ client, org, publicDir, log = console.log }) {
       return;
     }
     if (pathname === '/api/snapshot') {
-      try {
-        sendJson(res, 200, await refresh());
-      } catch (err) {
-        sendJson(res, 502, { error: { kind: err?.kind ?? 'unknown', message: err?.message ?? String(err) } });
+      const latest = hub.latest();
+      if (latest) {
+        sendJson(res, 200, latest);
+      } else {
+        res.writeHead(204, BASE_HEADERS);
+        res.end();
       }
+      return;
+    }
+    if (pathname === '/api/refresh') {
+      streamRefresh(res, hub, url.searchParams.get('trigger') === 'manual' ? 'manual' : 'auto');
       return;
     }
 
@@ -102,7 +132,16 @@ export function createServer({ client, org, publicDir, log = console.log }) {
     } catch {
       notFound(res);
     }
-  });
+  }
 
+  const server = http.createServer((req, res) => {
+    handle(req, res, server.address().port).catch(() => {
+      if (!res.headersSent) {
+        send(res, 500, TEXT, 'Internal error');
+      } else {
+        res.end();
+      }
+    });
+  });
   return server;
 }

@@ -119,10 +119,13 @@ async function run() {
   }
   const { createGithubClient } = await import('./github.js');
   const { createServer } = await import('./server.js');
+  const { createRefreshHub } = await import('./hub.js');
+  const { runRefresh } = await import('./refresh.js');
   const client = createGithubClient();
   const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
   const listen = (port, org) => new Promise((resolve, reject) => {
-    const server = createServer({ client, org, publicDir });
+    const hub = createRefreshHub({ client, org, runRefresh });
+    const server = createServer({ hub, org, publicDir });
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve(server));
   });

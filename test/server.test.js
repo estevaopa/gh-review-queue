@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,21 +13,35 @@ writeFileSync(join(publicDir, 'index.html'), '<!doctype html><title>x</title>');
 writeFileSync(join(publicDir, 'lib', 'state.js'), 'export {};');
 writeFileSync(join(publicDir, 'notes.txt'), 'secret');
 
-const snapshot = { org: 'acme', viewerLogin: 'ana', fetchedAt: '2026-11-30T12:00:00.000Z', total: 0, truncated: false, prs: [] };
-const client = {
-  calls: 0,
-  result: () => Promise.resolve({ snapshot, stats: { cost: 3, remaining: 4990, ms: 1200 } }),
-  fetchSnapshot() {
-    this.calls += 1;
-    return this.result();
+const snapshot = { org: 'acme', viewerLogin: 'ana', fetchedAt: '2026-12-01T12:00:00.000Z', failedRepos: [], prs: [] };
+const DONE = { type: 'done', snapshot, cached: false };
+
+const hub = {
+  snapshot: null,
+  script: [],
+  triggers: [],
+  unsubscribed: 0,
+  listener: null,
+  latest() {
+    return this.snapshot;
+  },
+  subscribe(trigger, listener) {
+    this.triggers.push(trigger);
+    this.listener = listener;
+    for (const event of this.script) {
+      listener(event);
+    }
+    return () => {
+      this.unsubscribed += 1;
+    };
   },
 };
-const logs = [];
+
 let server;
 let port;
 
 before(async () => {
-  server = createServer({ client, org: 'acme', publicDir, log: (line) => logs.push(line) });
+  server = createServer({ hub, org: 'acme', publicDir });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   port = server.address().port;
 });
@@ -41,6 +56,7 @@ const get = (path, host = `localhost:${port}`, extraHeaders = {}) => new Promise
   req.on('error', reject);
   req.end();
 });
+const lines = (body) => body.split('\n').filter(Boolean).map((line) => JSON.parse(line));
 
 test('GET / serves index.html as text/html', async () => {
   const res = await get('/');
@@ -69,50 +85,86 @@ test('foreign Host header is rejected with 403 and no CORS header is sent', asyn
 });
 
 test('GET /api/config returns the org', async () => {
-  const res = await get('/api/config');
-  assert.deepEqual(JSON.parse(res.body), { org: 'acme' });
+  assert.deepEqual(JSON.parse((await get('/api/config')).body), { org: 'acme' });
 });
 
-test('GET /api/snapshot returns the snapshot and logs the refresh', async () => {
-  const res = await get('/api/snapshot');
+test('/api/snapshot is 204 without a snapshot and 200 with one', async () => {
+  hub.snapshot = null;
+  const empty = await get('/api/snapshot');
+  assert.equal(empty.status, 204);
+  assert.equal(empty.body, '');
+  hub.snapshot = snapshot;
+  const full = await get('/api/snapshot');
+  assert.equal(full.status, 200);
+  assert.deepEqual(JSON.parse(full.body), snapshot);
+});
+
+test('/api/refresh streams NDJSON lines and ends after done', async () => {
+  hub.triggers = [];
+  hub.script = [{ type: 'progress', message: 'Loading repositories…' }, { type: 'repo', repo: 'a', prs: [] }, DONE, { type: 'progress', message: 'late' }];
+  const res = await get('/api/refresh');
   assert.equal(res.status, 200);
-  assert.deepEqual(JSON.parse(res.body), snapshot);
-  assert.equal(res.headers['access-control-allow-origin'], undefined);
-  assert.equal(logs.at(-1), '[review-queue] 0 PRs in 1.2 s, 3 points, 4990 left');
+  assert.match(res.headers['content-type'], /^application\/x-ndjson/);
+  assert.deepEqual(lines(res.body), hub.script.slice(0, 3));
+  await get('/api/refresh?trigger=manual');
+  await get('/api/refresh?trigger=x');
+  assert.deepEqual(hub.triggers, ['auto', 'manual', 'auto']);
 });
 
-test('GET /api/snapshot maps a client failure to 502', async () => {
-  client.result = () => Promise.reject({ kind: 'transient', message: 'HTTP 502' });
-  const res = await get('/api/snapshot');
-  assert.equal(res.status, 502);
-  assert.deepEqual(JSON.parse(res.body), { error: { kind: 'transient', message: 'HTTP 502' } });
+test('/api/refresh ends after an error event', async () => {
+  hub.script = [{ type: 'error', error: { kind: 'rate_limited', message: 'GitHub rate limit reached', resetAt: 1 } }];
+  const res = await get('/api/refresh');
+  assert.deepEqual(lines(res.body), hub.script);
 });
 
-test('concurrent snapshot requests share one fetch', async () => {
-  let release;
-  client.calls = 0;
-  client.result = () => new Promise((resolve) => { release = () => resolve({ snapshot, stats: { cost: 1, remaining: 1, ms: 1 } }); });
-  const both = Promise.all([get('/api/snapshot'), get('/api/snapshot')]);
+test('closing a stream mid-refresh does not stop the refresh', async () => {
+  hub.script = [{ type: 'progress', message: 'Loading repositories…' }];
+  hub.unsubscribed = 0;
+  await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/api/refresh', headers: { Host: `localhost:${port}` } }, (res) => {
+      res.once('data', () => {
+        req.destroy();
+        resolve();
+      });
+    });
+    req.on('error', () => {});
+    req.on('close', resolve);
+    req.end();
+    setTimeout(() => reject(new Error('no data')), 2000);
+  });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  release();
-  const [a, b] = await both;
-  assert.equal(a.status, 200);
-  assert.equal(b.status, 200);
-  assert.equal(client.calls, 1);
+  assert.equal(hub.unsubscribed, 1);
+  hub.listener({ type: 'progress', message: 'after close' });
+  hub.listener(DONE);
+  hub.script = [DONE];
+  assert.equal((await get('/api/refresh')).status, 200);
+});
+
+test('malformed request target gets 400', async () => {
+  const reply = await new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.write(`GET http://[ HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n`);
+    });
+    let data = '';
+    socket.on('data', (part) => { data += part; });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+  });
+  assert.match(reply, /^HTTP\/1\.1 400/);
+  assert.equal((await get('/api/config')).status, 200);
 });
 
 test('requests from other sites are rejected with 403', async () => {
-  client.calls = 0;
-  client.result = () => Promise.resolve({ snapshot, stats: { cost: 1, remaining: 1, ms: 1 } });
-  assert.equal((await get('/api/snapshot', undefined, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
-  assert.equal((await get('/api/snapshot', undefined, { 'Sec-Fetch-Site': 'same-site' })).status, 403);
+  hub.triggers = [];
+  hub.script = [DONE];
+  assert.equal((await get('/api/refresh', undefined, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+  assert.equal((await get('/api/refresh', undefined, { 'Sec-Fetch-Site': 'same-site' })).status, 403);
   assert.equal((await get('/api/snapshot', undefined, { Origin: 'https://evil.example' })).status, 403);
-  assert.equal(client.calls, 0);
-  assert.equal((await get('/api/snapshot', undefined, { 'Sec-Fetch-Site': 'same-origin', Origin: `http://localhost:${port}` })).status, 200);
+  assert.deepEqual(hub.triggers, []);
+  assert.equal((await get('/api/refresh', undefined, { 'Sec-Fetch-Site': 'same-origin', Origin: `http://localhost:${port}` })).status, 200);
   assert.equal((await get('/', undefined, { 'Sec-Fetch-Site': 'none' })).status, 200);
 });
 
 test('cross-site navigation to the page itself is allowed', async () => {
   assert.equal((await get('/', undefined, { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' })).status, 200);
-  assert.equal((await get('/app.js', undefined, { 'Sec-Fetch-Site': 'same-origin' })).status, 404);
 });
