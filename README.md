@@ -33,6 +33,35 @@ gh review-queue --org acme
 
 The page lives at `http://localhost:<port>` while the command runs. Stop it with Ctrl+C.
 
+## Terminal output
+
+To read the queue in the terminal instead of the browser, add one of these modes. No server is started and no browser is opened.
+
+```sh
+gh review-queue --org acme --print                 # print the queue once and exit
+gh review-queue --org acme --print --mine --flat   # only PRs waiting on your review, one list
+gh review-queue --org acme --watch --interval 2    # redraw every 2 minutes until Ctrl+C
+gh review-queue --org acme --json --author sam     # JSON, for scripts and `gh --jq`
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--print` | | Print the queue once and exit |
+| `--watch` | | Clear the screen and print the queue again every `--interval` minutes |
+| `--interval <min>` | `5` | Minutes between refreshes in `--watch` (1 to 30) |
+| `--json` | | Print the filtered pull requests as JSON and exit |
+| `--mine` | | Only pull requests that ask for your review directly (not through a team) |
+| `--reviewer <login\|team:slug>` | | Only pull requests waiting on that reviewer or team |
+| `--no-reviewer` | | Only pull requests with nobody pending |
+| `--author <login>` | | Only pull requests opened by that login |
+| `--repo <name>` | | Only pull requests of that repository |
+| `--sort oldest\|newest\|repo` | `oldest` | Order of the pull requests |
+| `--flat` | off | One list instead of grouping by repository; each line carries the repository name |
+
+Each pull request takes two lines: number, state, title, age and CI, then the author, block reasons, approvals, change requests and pending reviewers. The states and block reasons are the same as on the page. In a terminal the output is colored, the pull request number is a link (in terminals that support links), titles are cut to the window width and a progress line shows what is being loaded; when the output is piped, nothing is colored or cut. Set `NO_COLOR` to turn colors off.
+
+In `--watch`, the first refresh sets a baseline. A pull request that asks for your review after that is tagged `new` and rings the terminal bell. If a refresh fails, the last queue stays on screen under the error; on a rate limit, the next refresh waits until the limit resets.
+
 ## What the page shows
 
 Open, non-draft pull requests of every non-archived repository in the organization. The extension lists the repositories that have open pull requests and loads them one by one, four at a time, in name order. A strip under the header says what is being loaded (`Loading repositories…`, `Loading repo-a (3 of 18)…`, `Checking mergeability of repo-a…`), and each repository appears as soon as it is loaded.

@@ -3,21 +3,8 @@ import { buildView } from './lib/view.js';
 import { loadPrefs, savePrefs, INTERVAL_OPTIONS_MIN } from './lib/prefs.js';
 import { reconcileDone, notificationFor } from './lib/notify.js';
 import { createLineParser, initialLiveState, beginRefresh, applyEvent, livePrs, affectsList } from './lib/live.js';
+import { STATE_LABELS, REASON_LABELS } from './lib/labels.js';
 
-const STATE_LABELS = {
-  no_reviewer: 'No reviewer',
-  awaiting_review: 'Awaiting review',
-  changes_requested: 'Changes requested',
-  approved_blocked: 'Approved, blocked',
-  ready: 'Ready to merge',
-};
-const REASON_LABELS = {
-  ci_failing: 'CI failing',
-  ci_running: 'CI running',
-  conflict: 'Merge conflict',
-  github_blocked: 'Blocked by GitHub',
-  merge_unknown: 'Mergeability pending',
-};
 const CI_LABELS = { success: 'CI ✓', failure: 'CI ✗', pending: 'CI …', none: '' };
 const UPDATED_TICK_MS = 15000;
 
