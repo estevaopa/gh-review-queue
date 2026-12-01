@@ -1,32 +1,40 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildSearchQuery, normalizePr, classifyGhError, createGithubClient, SEARCH_CAP, MERGE_BATCH,
+  normalizePr, classifyGhError, createGithubClient, defaultRunGh, MERGE_BATCH, GH_TIMEOUT_MS, REPO_PRS_QUERY,
 } from '../src/github.js';
 
+const REPO = { owner: 'acme', name: 'repo-a' };
 let seq = 0;
 const prNode = (o = {}) => {
   seq += 1;
   return {
-    id: `PR_${seq}`, number: seq, title: `Title ${seq}`, url: `https://github.com/acme/repo-a/pull/${seq}`,
+    id: `PR_${seq}`, number: seq, isDraft: false, title: `Title ${seq}`, url: `https://github.com/acme/repo-a/pull/${seq}`,
     createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-02T00:00:00Z',
-    author: { login: 'sam' }, repository: { name: 'repo-a', owner: { login: 'acme' } },
-    reviewDecision: null, mergeable: 'MERGEABLE',
+    author: { login: 'sam' }, reviewDecision: null, mergeable: 'MERGEABLE',
     reviewRequests: { nodes: [] }, reviews: { nodes: [] },
     commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
     ...o,
   };
 };
 const approvedNode = () => prNode({ reviews: { nodes: [{ author: { login: 'ana', __typename: 'User' }, state: 'APPROVED', submittedAt: '2026-11-03T00:00:00Z' }] } });
-const searchPage = ({ nodes, hasNextPage = false, endCursor = null, issueCount = nodes.length, cost = 2, remaining = 4990 }) => JSON.stringify({
-  data: { rateLimit: { cost, remaining }, viewer: { login: 'ana' }, search: { issueCount, pageInfo: { hasNextPage, endCursor }, nodes } },
-});
 const queryOf = (args) => args.find((a) => a.startsWith('query=')) ?? '';
-const isSearch = (args) => queryOf(args).includes('search(');
+const isRepos = (args) => queryOf(args).includes('organization(');
+const isRepoPrs = (args) => queryOf(args).includes('repository(');
 const isMerge = (args) => queryOf(args).includes('nodes(ids:');
 const idsOf = (args) => [...queryOf(args).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-const mergeReply = (args, state = 'CLEAN', cost = 1, remaining = 4980) => JSON.stringify({
-  data: { rateLimit: { cost, remaining }, nodes: idsOf(args).map((id) => ({ id, mergeStateStatus: state })) },
+const reposPage = ({ repos, hasNextPage = false, endCursor = null }) => JSON.stringify({
+  data: {
+    rateLimit: { cost: 1, remaining: 4999 }, viewer: { login: 'ana' },
+    organization: { repositories: { pageInfo: { hasNextPage, endCursor }, nodes: repos } },
+  },
+});
+const repoNode = (name, open) => ({ name, owner: { login: 'acme' }, pullRequests: { totalCount: open } });
+const prsPage = ({ nodes, hasNextPage = false, endCursor = null, cost = 2, remaining = 4990 }) => JSON.stringify({
+  data: { rateLimit: { cost, remaining }, repository: { pullRequests: { pageInfo: { hasNextPage, endCursor }, nodes } } },
+});
+const mergeReply = (args, state = 'CLEAN') => JSON.stringify({
+  data: { rateLimit: { cost: 1, remaining: 4980 }, nodes: idsOf(args).map((id) => ({ id, mergeStateStatus: state })) },
 });
 const fakeRunGh = (handler) => {
   const calls = [];
@@ -36,12 +44,8 @@ const fakeRunGh = (handler) => {
   };
   return { runGh, calls };
 };
-const FIXED_NOW = () => new Date('2026-11-30T12:00:00Z');
 
-test('buildSearchQuery scopes to the org, open non-draft PRs of non-archived repos', () =>
-  assert.equal(buildSearchQuery('acme'), 'org:acme is:pr is:open draft:false archived:false'));
-
-test('normalizePr maps reviewers, reviews, bots, ghost authors and CI', () => {
+test('normalizePr maps reviewers, reviews, bots, ghost authors and CI with the repo context', () => {
   const pr = normalizePr(prNode({
     id: 'PR_X', number: 7, author: null,
     reviewRequests: { nodes: [
@@ -56,7 +60,7 @@ test('normalizePr maps reviewers, reviews, bots, ghost authors and CI', () => {
       { author: null, state: 'COMMENTED', submittedAt: '2026-11-04T00:00:00Z' },
     ] },
     commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
-  }));
+  }), { owner: 'acme', repo: 'repo-a' });
   assert.equal(pr.id, 'PR_X');
   assert.equal(pr.key, 'repo-a#7');
   assert.equal(pr.owner, 'acme');
@@ -70,90 +74,93 @@ test('normalizePr maps reviewers, reviews, bots, ghost authors and CI', () => {
 });
 
 test('normalizePr drops unsubmitted PENDING reviews', () => {
-  const pr = normalizePr(prNode({ reviews: { nodes: [{ author: { login: 'ana', __typename: 'User' }, state: 'PENDING', submittedAt: null }] } }));
+  const pr = normalizePr(prNode({ reviews: { nodes: [{ author: { login: 'ana', __typename: 'User' }, state: 'PENDING', submittedAt: null }] } }), { owner: 'acme', repo: 'repo-a' });
   assert.deepEqual(pr.reviews, []);
 });
 
-test('normalizePr keeps commits without rollup and repos with a rule', () => {
-  const pr = normalizePr(prNode({ reviewDecision: 'REVIEW_REQUIRED', commits: { nodes: [] } }));
-  assert.equal(pr.reviewDecision, 'REVIEW_REQUIRED');
-  assert.equal(pr.ci, null);
+test('review history excludes COMMENTED reviews so change requests stay in the window', () =>
+  assert.match(REPO_PRS_QUERY, /reviews\(last: 30, states: \[APPROVED, CHANGES_REQUESTED, DISMISSED\]\)/));
+
+test('listRepos keeps repos with open PRs and paginates', async () => {
+  const page1 = Array.from({ length: 100 }, (_, i) => repoNode(`r${String(i).padStart(3, '0')}`, i % 2));
+  const page2 = [repoNode('s1', 1), repoNode('s2', 4), repoNode('s3', 2)];
+  const { runGh, calls } = fakeRunGh((args, n) => (n === 1
+    ? reposPage({ repos: page1, hasNextPage: true, endCursor: 'c1' })
+    : reposPage({ repos: page2 })));
+  const { viewerLogin, repos } = await createGithubClient({ runGh }).listRepos('acme');
+  assert.equal(repos.length, 53);
+  assert.deepEqual(repos[0], { owner: 'acme', name: 'r001', open: 1 });
+  assert.deepEqual(repos.at(-1), { owner: 'acme', name: 's3', open: 2 });
+  assert.equal(viewerLogin, 'ana');
+  assert.ok(calls.every(isRepos));
+  assert.ok(calls[0].join(' ').includes('-f org=acme'));
+  assert.ok(calls[1].join(' ').includes('-f cursor=c1'));
 });
 
-test('fetchSnapshot follows pagination', async () => {
+test('fetchRepo paginates PRs, drops drafts, and normalizes with the repo context', async () => {
+  const first = Array.from({ length: 50 }, (_, i) => prNode({ isDraft: i < 2 }));
+  const second = Array.from({ length: 7 }, () => prNode());
   const { runGh, calls } = fakeRunGh((args, n) => {
     if (isMerge(args)) return mergeReply(args);
-    if (n === 1) return searchPage({ nodes: Array.from({ length: 50 }, () => prNode()), hasNextPage: true, endCursor: 'c1', issueCount: 57 });
-    return searchPage({ nodes: Array.from({ length: 7 }, () => prNode()), issueCount: 57 });
+    return n === 1 ? prsPage({ nodes: first, hasNextPage: true, endCursor: 'p1' }) : prsPage({ nodes: second });
   });
-  const { snapshot } = await createGithubClient({ runGh, now: FIXED_NOW }).fetchSnapshot('acme');
-  assert.equal(snapshot.prs.length, 57);
-  assert.equal(snapshot.truncated, false);
-  assert.equal(snapshot.total, 57);
-  const second = calls.filter(isSearch)[1];
-  assert.ok(second.join(' ').includes('-f cursor=c1'));
-  assert.ok(calls.filter(isSearch)[0].join(' ').includes('-f q=org:acme is:pr is:open draft:false archived:false'));
-  assert.ok(calls.filter(isSearch)[0].join(' ').includes('-F first=50'));
+  const { prs } = await createGithubClient({ runGh }).fetchRepo(REPO);
+  assert.equal(prs.length, 55);
+  assert.ok(prs.every((pr) => pr.repo === 'repo-a' && pr.owner === 'acme' && pr.key === `repo-a#${pr.number}`));
+  const prCalls = calls.filter(isRepoPrs);
+  assert.equal(prCalls.length, 2);
+  const firstArgs = prCalls[0].join(' ');
+  assert.ok(firstArgs.includes('-f owner=acme') && firstArgs.includes('-f name=repo-a') && firstArgs.includes('-F first=50'));
+  assert.ok(prCalls[1].join(' ').includes('-f cursor=p1'));
 });
 
-test('fetchSnapshot truncates at SEARCH_CAP', async () => {
-  const { runGh, calls } = fakeRunGh((args) => {
-    if (isMerge(args)) return mergeReply(args);
-    return searchPage({ nodes: Array.from({ length: 50 }, () => prNode()), hasNextPage: true, endCursor: 'next', issueCount: 1500 });
-  });
-  const { snapshot } = await createGithubClient({ runGh, now: FIXED_NOW }).fetchSnapshot('acme');
-  assert.equal(snapshot.prs.length, SEARCH_CAP);
-  assert.equal(snapshot.truncated, true);
-  assert.equal(snapshot.total, 1500);
-  assert.equal(calls.filter(isSearch).length, 20);
-});
-
-test('merge state only for candidates, in batches of MERGE_BATCH', async () => {
+test('fetchRepo checks merge state of candidates in batches and calls onMergeCheck once', async () => {
   const candidates = Array.from({ length: 45 }, approvedNode);
   const others = Array.from({ length: 5 }, () => prNode());
-  const { runGh, calls } = fakeRunGh((args) => {
-    if (isMerge(args)) return mergeReply(args, 'BLOCKED');
-    return searchPage({ nodes: [...candidates, ...others] });
-  });
-  const { snapshot } = await createGithubClient({ runGh, now: FIXED_NOW }).fetchSnapshot('acme');
+  const { runGh, calls } = fakeRunGh((args) => (isMerge(args) ? mergeReply(args, 'BLOCKED') : prsPage({ nodes: [...candidates, ...others] })));
+  let mergeChecks = 0;
+  const { prs } = await createGithubClient({ runGh }).fetchRepo(REPO, { onMergeCheck: () => { mergeChecks += 1; } });
   assert.equal(MERGE_BATCH, 20);
   assert.deepEqual(calls.filter(isMerge).map((args) => idsOf(args).length), [20, 20, 5]);
-  const byId = new Map(snapshot.prs.map((pr) => [pr.id, pr]));
+  assert.equal(mergeChecks, 1);
+  const byId = new Map(prs.map((pr) => [pr.id, pr]));
   assert.ok(candidates.every((node) => byId.get(node.id).mergeState === 'BLOCKED'));
   assert.ok(others.every((node) => byId.get(node.id).mergeState === null));
 });
 
-test('invalid node id is rejected before building the merge query', async () => {
-  const { runGh, calls } = fakeRunGh((args) => {
-    if (isMerge(args)) return mergeReply(args);
-    return searchPage({ nodes: [{ ...approvedNode(), id: 'x") { evil' }] });
-  });
-  await assert.rejects(createGithubClient({ runGh, now: FIXED_NOW }).fetchSnapshot('acme'), (err) => err.kind === 'unknown');
+test('fetchRepo without candidates skips the merge check', async () => {
+  const { runGh, calls } = fakeRunGh(() => prsPage({ nodes: [prNode()] }));
+  let mergeChecks = 0;
+  await createGithubClient({ runGh }).fetchRepo(REPO, { onMergeCheck: () => { mergeChecks += 1; } });
   assert.equal(calls.filter(isMerge).length, 0);
+  assert.equal(mergeChecks, 0);
 });
 
-test('stats sum cost, keep last remaining, and the viewer comes from the first page', async () => {
-  const { runGh } = fakeRunGh((args, n) => {
-    if (isMerge(args)) return mergeReply(args, 'CLEAN', 1, 4900);
-    if (n === 1) return searchPage({ nodes: [approvedNode()], hasNextPage: true, endCursor: 'c1', cost: 2, remaining: 4950 });
-    return searchPage({ nodes: [prNode()], cost: 2, remaining: 4940 });
-  });
-  const { snapshot, stats } = await createGithubClient({ runGh, now: FIXED_NOW }).fetchSnapshot('acme');
-  assert.equal(stats.cost, 5);
-  assert.equal(stats.remaining, 4900);
-  assert.equal(snapshot.viewerLogin, 'ana');
-  assert.equal(snapshot.org, 'acme');
-  assert.equal(snapshot.fetchedAt, '2026-11-30T12:00:00.000Z');
+test('fetchRepo stats sum cost and keep the last remaining', async () => {
+  const { runGh } = fakeRunGh((args) => (isMerge(args) ? mergeReply(args) : prsPage({ nodes: [approvedNode()], cost: 2, remaining: 4990 })));
+  const { stats } = await createGithubClient({ runGh }).fetchRepo(REPO);
+  assert.deepEqual(stats, { cost: 3, remaining: 4980 });
+});
+
+test('invalid node id is rejected before the merge query', async () => {
+  const { runGh, calls } = fakeRunGh((args) => (isMerge(args) ? mergeReply(args) : prsPage({ nodes: [{ ...approvedNode(), id: 'x") { evil' }] })));
+  await assert.rejects(createGithubClient({ runGh }).fetchRepo(REPO), (err) => err.kind === 'unknown');
+  assert.equal(calls.filter(isMerge).length, 0);
 });
 
 test('GraphQL errors in a 200 response reject as unknown', async () => {
   const { runGh } = fakeRunGh(() => JSON.stringify({ errors: [{ message: 'Something broke' }] }));
-  await assert.rejects(createGithubClient({ runGh }).fetchSnapshot('acme'), (err) => err.kind === 'unknown' && err.message === 'Something broke');
+  await assert.rejects(createGithubClient({ runGh }).fetchRepo(REPO), (err) => err.kind === 'unknown' && err.message === 'Something broke');
+});
+
+test('GraphQL RATE_LIMITED error is rate_limited', async () => {
+  const { runGh } = fakeRunGh(() => JSON.stringify({ errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] }));
+  await assert.rejects(createGithubClient({ runGh }).listRepos('acme'), (err) => err.kind === 'rate_limited' && err.secondary === false);
 });
 
 test('HTML in stdout rejects as transient', async () => {
   const { runGh } = fakeRunGh(() => '<!DOCTYPE html><html>Unicorn</html>');
-  await assert.rejects(createGithubClient({ runGh }).fetchSnapshot('acme'), (err) => err.kind === 'transient');
+  await assert.rejects(createGithubClient({ runGh }).listRepos('acme'), (err) => err.kind === 'transient');
 });
 
 test('classifyGhError', () => {
@@ -166,8 +173,41 @@ test('classifyGhError', () => {
   assert.equal(kind({ stderr: '', stdout: '  <html>' }), 'transient');
   assert.equal(kind({ message: 'connect ETIMEDOUT' }), 'transient');
   assert.equal(kind({ message: 'read ECONNRESET' }), 'transient');
-  assert.equal(kind({ stderr: 'API rate limit exceeded' }), 'transient');
   assert.deepEqual(classifyGhError({ stderr: 'GraphQL: Something\n' }), { kind: 'unknown', message: 'GraphQL: Something' });
+});
+
+test('classifyGhError rate limits', () => {
+  assert.deepEqual(classifyGhError({ stderr: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' }),
+    { kind: 'rate_limited', message: 'gh: API rate limit exceeded for user ID 1. (HTTP 403)', secondary: false });
+  assert.equal(classifyGhError({ stderr: 'You have exceeded a secondary rate limit. Please wait a few minutes.' }).secondary, true);
+  assert.equal(classifyGhError({ stderr: 'You have triggered an abuse detection mechanism.' }).secondary, true);
+});
+
+test('a gh call killed by the timeout is transient', () => {
+  assert.deepEqual(
+    classifyGhError({ killed: true, signal: 'SIGKILL', stderr: '', message: 'Command failed: gh api graphql -f query=...' }),
+    { kind: 'transient', message: 'GitHub CLI did not answer within 60 s' },
+  );
+});
+
+test('defaultRunGh runs gh with a 60 s timeout and passes kill details on', async () => {
+  assert.equal(GH_TIMEOUT_MS, 60000);
+  let seenOptions;
+  const execFileImpl = (cmd, args, options, callback) => {
+    seenOptions = options;
+    callback(Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGKILL' }), '', '');
+  };
+  await assert.rejects(defaultRunGh(['api', 'user'], { execFileImpl }), (err) => err.killed === true && err.signal === 'SIGKILL');
+  assert.equal(seenOptions.timeout, 60000);
+  assert.equal(seenOptions.killSignal, 'SIGKILL');
+});
+
+test('fetchRateLimitReset reads the GraphQL reset', async () => {
+  const { runGh, calls } = fakeRunGh(() => JSON.stringify({ resources: { graphql: { reset: 1767225600 } } }));
+  assert.equal(await createGithubClient({ runGh }).fetchRateLimitReset(), 1767225600000);
+  assert.deepEqual(calls[0], ['api', 'rate_limit']);
+  const failing = async () => { throw { stderr: 'gh: HTTP 502' }; };
+  assert.equal(await createGithubClient({ runGh: failing }).fetchRateLimitReset(), null);
 });
 
 test('validateOrg rejects not_found on HTTP 404', async () => {
@@ -181,28 +221,13 @@ test('validateOrg calls the orgs endpoint', async () => {
   assert.deepEqual(calls[0], ['api', 'orgs/acme']);
 });
 
-test('review history excludes COMMENTED reviews so change requests stay in the window', async () => {
-  const { SEARCH_QUERY } = await import('../src/github.js');
-  assert.match(SEARCH_QUERY, /reviews\(last: 30, states: \[APPROVED, CHANGES_REQUESTED, DISMISSED\]\)/);
-});
-
-test('a gh call killed by the timeout is transient', () => {
-  assert.deepEqual(
-    classifyGhError({ killed: true, signal: 'SIGKILL', stderr: '', message: 'Command failed: gh api graphql -f query=...' }),
-    { kind: 'transient', message: 'GitHub CLI did not answer within 60 s' },
-  );
-});
-
-test('defaultRunGh runs gh with a 60 s timeout and passes kill details on', async () => {
-  const { defaultRunGh, GH_TIMEOUT_MS } = await import('../src/github.js');
-  assert.equal(GH_TIMEOUT_MS, 60000);
-  let seenOptions;
-  const execFileImpl = (cmd, args, options, callback) => {
-    seenOptions = options;
-    const error = Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGKILL' });
-    callback(error, '', '');
-  };
-  await assert.rejects(defaultRunGh(['api', 'user'], { execFileImpl }), (err) => err.killed === true && err.signal === 'SIGKILL');
-  assert.equal(seenOptions.timeout, 60000);
-  assert.equal(seenOptions.killSignal, 'SIGKILL');
+test('listRepos keeps the open PR count and fetchRepo asks only for that many', async () => {
+  const { runGh: listGh } = fakeRunGh(() => reposPage({ repos: [repoNode('repo-a', 3), repoNode('repo-b', 80)] }));
+  const { repos } = await createGithubClient({ runGh: listGh }).listRepos('acme');
+  assert.deepEqual(repos, [{ owner: 'acme', name: 'repo-a', open: 3 }, { owner: 'acme', name: 'repo-b', open: 80 }]);
+  const { runGh, calls } = fakeRunGh(() => prsPage({ nodes: [prNode()] }));
+  await createGithubClient({ runGh }).fetchRepo(repos[0]);
+  await createGithubClient({ runGh }).fetchRepo(repos[1]);
+  assert.ok(calls[0].join(' ').includes('-F first=3'));
+  assert.ok(calls[1].join(' ').includes('-F first=50'));
 });

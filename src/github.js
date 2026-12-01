@@ -2,41 +2,43 @@ import { execFile } from 'node:child_process';
 import { isMergeCandidate } from '../public/lib/state.js';
 
 /** @typedef {import('../public/lib/types.js').NormalizedPr} NormalizedPr */
-/** @typedef {import('../public/lib/types.js').Snapshot} Snapshot */
-/** @typedef {{kind: 'auth'|'not_found'|'transient'|'unknown', message: string}} GhFailure */
+/** @typedef {{kind: 'auth'|'not_found'|'transient'|'rate_limited'|'unknown', message: string, secondary?: boolean}} GhFailure */
+/** @typedef {{cost: number, remaining: number|null}} CallStats */
 
-export const PAGE_SIZE = 50;
+export const REPO_PAGE_SIZE = 100;
+export const PR_PAGE_SIZE = 50;
 export const MERGE_BATCH = 20;
-export const SEARCH_CAP = 1000;
 export const GH_TIMEOUT_MS = 60000;
 
-export const SEARCH_QUERY = `query($q: String!, $first: Int!, $cursor: String) {
+export const REPOS_QUERY = `query($org: String!, $cursor: String) {
   rateLimit { cost remaining }
   viewer { login }
-  search(query: $q, type: ISSUE, first: $first, after: $cursor) {
-    issueCount
-    pageInfo { hasNextPage endCursor }
-    nodes { ... on PullRequest {
-      id number title url createdAt updatedAt
-      author { login }
-      repository { name owner { login } }
-      reviewDecision mergeable
-      reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Team { slug } } } }
-      reviews(last: 30, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) { nodes { author { login __typename } state submittedAt } }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-    } }
+  organization(login: $org) {
+    repositories(first: ${REPO_PAGE_SIZE}, after: $cursor, isArchived: false, orderBy: {field: NAME, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { name owner { login } pullRequests(states: OPEN) { totalCount } }
+    }
+  }
+}`;
+
+export const REPO_PRS_QUERY = `query($owner: String!, $name: String!, $first: Int!, $cursor: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: $first, after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id number isDraft title url createdAt updatedAt
+        author { login }
+        reviewDecision mergeable
+        reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Team { slug } } } }
+        reviews(last: 30, states: [APPROVED, CHANGES_REQUESTED, DISMISSED]) { nodes { author { login __typename } state submittedAt } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      }
+    }
   }
 }`;
 
 const NODE_ID = /^[A-Za-z0-9_=-]+$/;
-
-/**
- * @param {string} org
- * @returns {string}
- */
-export function buildSearchQuery(org) {
-  return `org:${org} is:pr is:open draft:false archived:false`;
-}
 
 /**
  * @param {string[]} ids
@@ -63,15 +65,16 @@ function toPendingReviewer(reviewer) {
 }
 
 /**
- * @param {object} node A PullRequest node from SEARCH_QUERY.
+ * @param {object} node A PullRequest node from REPO_PRS_QUERY.
+ * @param {{owner: string, repo: string}} context
  * @returns {NormalizedPr}
  */
-export function normalizePr(node) {
+export function normalizePr(node, { owner, repo }) {
   return {
     id: node.id,
-    key: `${node.repository.name}#${node.number}`,
-    owner: node.repository.owner.login,
-    repo: node.repository.name,
+    key: `${repo}#${node.number}`,
+    owner,
+    repo,
     number: node.number,
     title: node.title,
     url: node.url,
@@ -97,7 +100,7 @@ export function normalizePr(node) {
 const firstLine = (text) => (text ?? '').split('\n').map((line) => line.trim()).find(Boolean) ?? '';
 
 /**
- * @param {{stderr?: string, stdout?: string, message?: string}} err
+ * @param {{stderr?: string, stdout?: string, message?: string, killed?: boolean, signal?: string|null}} err
  * @returns {GhFailure}
  */
 export function classifyGhError(err) {
@@ -106,13 +109,19 @@ export function classifyGhError(err) {
   }
   const text = `${err.stderr ?? ''}\n${err.message ?? ''}`;
   const message = (firstLine(err.stderr) || firstLine(err.message) || 'Unknown error').slice(0, 300);
+  if (/secondary rate limit|abuse detection/i.test(text)) {
+    return { kind: 'rate_limited', message, secondary: true };
+  }
+  if (/rate limit|RATE_LIMITED/i.test(text)) {
+    return { kind: 'rate_limited', message, secondary: false };
+  }
   if (/HTTP 401|gh auth login|not logged in|authentication required/i.test(text)) {
     return { kind: 'auth', message };
   }
   if (/HTTP 404|Could not resolve to an Organization/i.test(text)) {
     return { kind: 'not_found', message };
   }
-  if (/HTTP 5\d\d|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|timed? ?out|rate limit/i.test(text)
+  if (/HTTP 5\d\d|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|timed? ?out/i.test(text)
     || (err.stdout ?? '').trimStart().startsWith('<')) {
     return { kind: 'transient', message };
   }
@@ -140,9 +149,9 @@ export function defaultRunGh(args, { execFileImpl = execFile } = {}) {
 const chunk = (items, size) => Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
 
 /**
- * @param {{runGh?: (args: string[]) => Promise<string>, now?: () => Date}} [options]
+ * @param {{runGh?: (args: string[]) => Promise<string>}} [options]
  */
-export function createGithubClient({ runGh = defaultRunGh, now = () => new Date() } = {}) {
+export function createGithubClient({ runGh = defaultRunGh } = {}) {
   async function graphql(args) {
     let stdout;
     try {
@@ -157,10 +166,14 @@ export function createGithubClient({ runGh = defaultRunGh, now = () => new Date(
       throw classifyGhError({ stdout, message: 'GitHub returned a response that is not JSON' });
     }
     if (parsed.errors?.length) {
-      throw { kind: 'unknown', message: parsed.errors[0].message };
+      const [first] = parsed.errors;
+      const failure = classifyGhError({ stderr: `${first.type ?? ''} ${first.message}` });
+      throw { ...failure, message: first.message };
     }
     return parsed.data;
   }
+
+  const query = (text, variables) => ['api', 'graphql', '-f', `query=${text}`, ...variables];
 
   return {
     /**
@@ -177,63 +190,85 @@ export function createGithubClient({ runGh = defaultRunGh, now = () => new Date(
 
     /**
      * @param {string} org
-     * @returns {Promise<{snapshot: Snapshot, stats: {cost: number, remaining: number|null, ms: number}}>}
+     * @returns {Promise<{viewerLogin: string, repos: Array<{owner: string, name: string, open: number}>, stats: CallStats}>}
      */
-    async fetchSnapshot(org) {
-      const startedAt = now().getTime();
-      const q = buildSearchQuery(org);
-      const prs = [];
+    async listRepos(org) {
+      const repos = [];
+      const stats = { cost: 0, remaining: null };
+      let viewerLogin = '';
       let cursor = null;
       let hasNextPage = false;
-      let total = 0;
-      let viewerLogin = '';
-      let cost = 0;
-      let remaining = null;
-
       do {
-        const args = ['api', 'graphql', '-f', `query=${SEARCH_QUERY}`, '-f', `q=${q}`, '-F', `first=${PAGE_SIZE}`];
-        if (cursor) {
-          args.push('-f', `cursor=${cursor}`);
-        }
-        const data = await graphql(args);
+        const data = await graphql(query(REPOS_QUERY, ['-f', `org=${org}`, ...(cursor ? ['-f', `cursor=${cursor}`] : [])]));
         viewerLogin ||= data.viewer.login;
-        total = data.search.issueCount;
-        for (const node of data.search.nodes) {
-          if (node?.id) {
-            prs.push(normalizePr(node));
+        const page = data.organization.repositories;
+        for (const node of page.nodes) {
+          if (node.pullRequests.totalCount > 0) {
+            repos.push({ owner: node.owner.login, name: node.name, open: node.pullRequests.totalCount });
           }
         }
-        cost += data.rateLimit.cost;
-        remaining = data.rateLimit.remaining;
-        hasNextPage = data.search.pageInfo.hasNextPage;
-        cursor = data.search.pageInfo.endCursor;
-      } while (hasNextPage && prs.length < SEARCH_CAP);
+        stats.cost += data.rateLimit.cost;
+        stats.remaining = data.rateLimit.remaining;
+        hasNextPage = page.pageInfo.hasNextPage;
+        cursor = page.pageInfo.endCursor;
+      } while (hasNextPage);
+      return { viewerLogin, repos, stats };
+    },
 
-      const kept = prs.slice(0, SEARCH_CAP);
-      const byId = new Map(kept.map((pr) => [pr.id, pr]));
-      for (const batch of chunk(kept.filter(isMergeCandidate), MERGE_BATCH)) {
-        const query = buildMergeStateQuery(batch.map((pr) => pr.id));
-        const data = await graphql(['api', 'graphql', '-f', `query=${query}`]);
+    /**
+     * @param {{owner: string, name: string, open?: number}} repo The open count sizes the first page; GraphQL cost grows with it.
+     * @param {{onMergeCheck?: () => void}} [hooks]
+     * @returns {Promise<{prs: NormalizedPr[], stats: CallStats}>}
+     */
+    async fetchRepo({ owner, name, open = PR_PAGE_SIZE }, { onMergeCheck } = {}) {
+      const first = Math.max(1, Math.min(open, PR_PAGE_SIZE));
+      const prs = [];
+      const stats = { cost: 0, remaining: null };
+      let cursor = null;
+      let hasNextPage = false;
+      do {
+        const variables = ['-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `first=${first}`, ...(cursor ? ['-f', `cursor=${cursor}`] : [])];
+        const data = await graphql(query(REPO_PRS_QUERY, variables));
+        const page = data.repository.pullRequests;
+        for (const node of page.nodes) {
+          if (node?.id && !node.isDraft) {
+            prs.push(normalizePr(node, { owner, repo: name }));
+          }
+        }
+        stats.cost += data.rateLimit.cost;
+        stats.remaining = data.rateLimit.remaining;
+        hasNextPage = page.pageInfo.hasNextPage;
+        cursor = page.pageInfo.endCursor;
+      } while (hasNextPage);
+
+      const batches = chunk(prs.filter(isMergeCandidate), MERGE_BATCH);
+      if (batches.length > 0) {
+        onMergeCheck?.();
+      }
+      const byId = new Map(prs.map((pr) => [pr.id, pr]));
+      for (const batch of batches) {
+        const data = await graphql(['api', 'graphql', '-f', `query=${buildMergeStateQuery(batch.map((pr) => pr.id))}`]);
         for (const node of data.nodes) {
           if (node?.id && byId.has(node.id)) {
             byId.get(node.id).mergeState = node.mergeStateStatus ?? null;
           }
         }
-        cost += data.rateLimit.cost;
-        remaining = data.rateLimit.remaining;
+        stats.cost += data.rateLimit.cost;
+        stats.remaining = data.rateLimit.remaining;
       }
+      return { prs, stats };
+    },
 
-      return {
-        snapshot: {
-          org,
-          viewerLogin,
-          fetchedAt: now().toISOString(),
-          total,
-          truncated: total > kept.length,
-          prs: kept,
-        },
-        stats: { cost, remaining, ms: now().getTime() - startedAt },
-      };
+    /**
+     * @returns {Promise<number|null>} Epoch milliseconds when the GraphQL quota resets.
+     */
+    async fetchRateLimitReset() {
+      try {
+        const reset = JSON.parse(await runGh(['api', 'rate_limit'])).resources.graphql.reset;
+        return Number.isFinite(reset) ? reset * 1000 : null;
+      } catch {
+        return null;
+      }
     },
   };
 }
