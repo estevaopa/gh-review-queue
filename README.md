@@ -75,3 +75,7 @@ npm test
 node src/cli.js --org acme --no-open
 gh extension install .   # run the local checkout as `gh review-queue`
 ```
+
+## License
+
+[MIT](LICENSE)
